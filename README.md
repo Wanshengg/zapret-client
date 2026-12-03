@@ -1,6 +1,6 @@
 # Zapret Client
 
-Настольный Windows-клиент для [Flowseal zapret-discord-youtube](https://github.com/Flowseal/zapret-discord-youtube). Позволяет подключать и отключать zapret, выбирать стратегию, просматривать журнал проверок и обновлять конфиги через графический интерфейс.
+Настольный Windows-клиент для [Flowseal zapret-discord-youtube](https://github.com/Flowseal/zapret-discord-youtube). Позволяет подключать и отключать zapret, выбирать стратегию, просматривать журнал проверок и обновлять конфиги через графический интерфейс. Поддерживает апстрим 2.x (`winws2.exe` + Lua) и старые релизы (`winws.exe`); внутренности zapret не изменяются — клиент читает стратегии `general*.bat` так же, как оригинальный `service.bat`.
 
 ## Возможности
 
@@ -19,7 +19,7 @@
 ## Скачать и установить
 
 1. Откройте [последний релиз](https://github.com/Wanshengg/zapret-client/releases/latest).
-2. Скачайте `Zapret Client Setup 0.1.4.exe`.
+2. Скачайте установщик `Zapret.Client.Setup.<версия>.exe` (актуальная версия — 0.2.0).
 3. Запустите установщик от имени администратора и следуйте инструкциям.
 
 Требуется 64-разрядная Windows 10 или Windows 11. Для работы zapret нужны права администратора.
