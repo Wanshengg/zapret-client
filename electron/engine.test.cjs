@@ -232,3 +232,36 @@ test('full strategy check tests every config, selects the best and cleans up', a
   assert.equal(results[1].avgPing, 25);
   assert.ok(!(await fs.readdir(runtime)).some((name) => name.startsWith('.dpi-test-')));
 });
+
+test('full strategy check runs DPI only after YouTube and Discord probes finish', async (t) => {
+  const runtime = await makeRuntime(t);
+  const dependencies = fakeDependencies(fakeChild());
+  let activeServiceProbes = 0;
+  let finishedServiceProbes = 0;
+  let dpiOverlapped = false;
+  dependencies.getDpiTarget = async () => ({ host: 'test.example.com', provider: 'Test' });
+  dependencies.probe = async (url) => {
+    activeServiceProbes += 1;
+    await Promise.resolve();
+    activeServiceProbes -= 1;
+    finishedServiceProbes += 1;
+    return {
+      ok: true,
+      code: url.includes('youtube') ? 204 : 200,
+      latency: 35,
+      httpOk: 3,
+      httpTotal: 3,
+      ping: { ok: true, latency: 25 },
+    };
+  };
+  dependencies.dpiProbe = async () => {
+    dpiOverlapped = activeServiceProbes > 0;
+    assert.equal(finishedServiceProbes, 2);
+    return { status: 'clear', okCount: 3, total: 3, blocked: 0, errors: 0, unsupported: 0, checks: [] };
+  };
+  const engine = new ZapretEngine(runtime, {}, dependencies);
+
+  const summary = await engine.checkAll();
+  assert.deepEqual(summary, { checked: 1, working: 1, bestStrategy: 'general.bat' });
+  assert.equal(dpiOverlapped, false);
+});

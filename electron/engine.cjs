@@ -439,11 +439,13 @@ class ZapretEngine {
         try {
           await this.startProcess(strategy.id);
           if (generation !== this.generation) return null;
-          const [youtube, discord, dpi] = await Promise.all([
+          const [youtube, discord] = await Promise.all([
             this.probe('https://www.youtube.com/generate_204', 7000, 204),
             this.probe('https://discord.com/api/v10/gateway', 7000, 200),
-            checkOnly ? this.dpiProbe(dpiTarget, dpiPayload) : Promise.resolve(undefined),
           ]);
+          if (generation !== this.generation) return null;
+          // DPI uploads can saturate a filtered connection and distort the service probes.
+          const dpi = checkOnly ? await this.dpiProbe(dpiTarget, dpiPayload) : undefined;
           if (generation !== this.generation) return null;
           const result = buildStrategyResult(strategy, youtube, discord, dpi);
           results.push(result);
