@@ -9,7 +9,19 @@ const USER_FILES = [
   'lists/list-exclude-user.txt',
   'lists/ipset-exclude-user.txt',
   'utils/game_filter.enabled',
+  'utils/youtube_ws.enabled',
 ];
+
+async function findEngineExecutable(runtimeDir) {
+  for (const name of ['winws2.exe', 'winws.exe']) {
+    const executable = path.join(runtimeDir, 'bin', name);
+    try {
+      await fs.access(executable);
+      return executable;
+    } catch { /* Try the other supported zapret engine. */ }
+  }
+  throw new Error('В релизе не найден winws.exe или winws2.exe');
+}
 
 async function githubLatest() {
   const response = await fetch(API_URL, {
@@ -71,14 +83,14 @@ class Updater {
       await extractZip(archive, { dir: stagingDir });
 
       let payloadDir = stagingDir;
-      try { await fs.access(path.join(payloadDir, 'bin', 'winws.exe')); }
+      try { await findEngineExecutable(payloadDir); }
       catch {
         const entries = await fs.readdir(stagingDir, { withFileTypes: true });
         const roots = entries.filter((entry) => entry.isDirectory());
         if (roots.length !== 1) throw new Error('Неизвестная структура ZIP-архива');
         payloadDir = path.join(stagingDir, roots[0].name);
       }
-      await fs.access(path.join(payloadDir, 'bin', 'winws.exe'));
+      await findEngineExecutable(payloadDir);
       await fs.access(path.join(payloadDir, 'general.bat'));
       for (const relative of USER_FILES) {
         await copyIfExists(path.join(this.runtimeDir, relative), path.join(payloadDir, relative));
@@ -98,7 +110,7 @@ class Updater {
           if (error.code !== 'EPERM' && error.code !== 'EBUSY') throw error;
           await fs.cp(payloadDir, this.runtimeDir, { recursive: true, errorOnExist: true });
         }
-        await fs.access(path.join(this.runtimeDir, 'bin', 'winws.exe'));
+        await findEngineExecutable(this.runtimeDir);
       } catch (error) {
         await fs.rm(this.runtimeDir, { recursive: true, force: true });
         if (hadRuntime) await fs.rename(backupDir, this.runtimeDir);
@@ -114,4 +126,4 @@ class Updater {
   }
 }
 
-module.exports = { Updater, githubLatest };
+module.exports = { Updater, githubLatest, findEngineExecutable, USER_FILES };

@@ -4,11 +4,9 @@ const fs = require('node:fs/promises');
 const path = require('node:path');
 const { EventEmitter } = require('node:events');
 const {
-  ZapretEngine, parseStrategy, tokenize, listStrategies, isProbeSuccessful,
+  ZapretEngine, parseStrategy, parseStrategyLaunch, readYoutubeWs, tokenize, isProbeSuccessful,
   parseCurlMetrics, parseDpiMetrics, selectBestResult,
 } = require('./engine.cjs');
-
-const upstream = path.join(__dirname, '..', '..', '.upstream');
 
 async function makeRuntime(t) {
   const runtime = await fs.mkdtemp(path.join(__dirname, '.engine-test-'));
@@ -49,18 +47,48 @@ function fakeDependencies(child, probe) {
   };
 }
 
-test('all current upstream strategies produce winws arguments', async () => {
-  const strategies = await listStrategies(upstream);
-  assert.ok(strategies.length >= 20, `Expected at least 20 strategies, got ${strategies.length}`);
-  assert.equal(strategies[0].id, 'general.bat');
-  for (const strategy of strategies) {
-    const source = await fs.readFile(path.join(upstream, strategy.id), 'utf8');
-    const args = parseStrategy(source, 'C:\\ProgramData\\ZapretClient\\runtime');
-    assert.ok(args.length > 20, strategy.id);
-    assert.ok(args.includes('--new'), strategy.id);
-    assert.ok(args.every((arg) => !/%(?:BIN|LISTS|GameFilter)/.test(arg)), strategy.id);
-    assert.ok(args.some((arg) => arg.includes('list-general.txt')), strategy.id);
-  }
+test('legacy strategies still launch winws.exe', () => {
+  const source = 'start "zapret: test" /min "%BIN%winws.exe" --wf-tcp=80,443 --hostlist="%LISTS%list-general.txt" --new';
+  const launch = parseStrategyLaunch(source, 'C:\\zapret');
+  assert.equal(launch.executable, 'winws.exe');
+  assert.deepEqual(launch.args, ['--wf-tcp=80,443', '--hostlist=C:\\zapret\\lists\\list-general.txt', '--new']);
+});
+
+test('zapret2 strategies launch winws2.exe with Lua and YouTube WS arguments', async (t) => {
+  const runtime = await makeRuntime(t);
+  const source = [
+    'start "zapret: test" /min "%BIN%winws2.exe" --wf-tcp-out=80,443,%GameFilterTCP% --wf-udp-out=443,%GameFilterUDP% %YoutubeWSOptions% ^',
+    '--lua-init=@"%LUA%blobs.lua" ^',
+    '%YoutubeWSProfile% ^',
+    '--name="Domain Quic" --hostlist="%LISTS%list-general.txt" --new',
+  ].join('\r\n');
+  const launch = parseStrategyLaunch(source, runtime, { tcp: '12', udp: '12' }, await readYoutubeWs(runtime));
+
+  assert.equal(launch.executable, 'winws2.exe');
+  assert.ok(launch.args.includes('--wf-tcp-out=80,443,12'));
+  assert.ok(launch.args.includes('--wf-tcp-empty=1'));
+  assert.ok(launch.args.includes('--lua-desync=wssize_first_retry'));
+  assert.ok(launch.args.includes('--lua-desync=multidisorder:pos=1,midsld-1:ip_id=zero'));
+  assert.ok(launch.args.some((arg) => arg.endsWith('blobs.lua')));
+  assert.ok(launch.args.every((arg) => !/%[A-Za-z]/.test(arg)));
+});
+
+test('YouTube WS modes match upstream defaults and saved settings', async (t) => {
+  const runtime = await makeRuntime(t);
+  const utils = path.join(runtime, 'utils');
+  await fs.mkdir(utils, { recursive: true });
+  const settingsFile = path.join(utils, 'youtube_ws.enabled');
+
+  assert.equal((await readYoutubeWs(runtime)).mode, 'ws-disorder');
+  await fs.writeFile(settingsFile, 'mode=disabled\r\n');
+  assert.deepEqual(await readYoutubeWs(runtime), { mode: 'disabled', options: '', profile: '' });
+  await fs.writeFile(settingsFile, 'mode=ws-fake\r\n');
+  const fake = await readYoutubeWs(runtime);
+  assert.equal(fake.mode, 'ws-fake');
+  assert.ok(fake.options.includes('--blob=gz:0x00000000'));
+  assert.ok(fake.profile.includes('--lua-desync=fake:blob=gz:'));
+  await fs.writeFile(settingsFile, 'mode=unknown\r\n');
+  assert.equal((await readYoutubeWs(runtime)).mode, 'disabled');
 });
 
 test('Windows quoted arguments stay intact', () => {
