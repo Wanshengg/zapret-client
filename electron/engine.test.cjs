@@ -4,17 +4,28 @@ const fs = require('node:fs/promises');
 const path = require('node:path');
 const { EventEmitter } = require('node:events');
 const {
-  ZapretEngine, parseStrategy, parseStrategyLaunch, readYoutubeWs, tokenize, isProbeSuccessful,
+  ZapretEngine, parseStrategy, tokenize, listStrategies, isProbeSuccessful,
   parseCurlMetrics, parseDpiMetrics, selectBestResult,
+  readGameFilter, readYoutubeWs, youtubeWsVariables,
 } = require('./engine.cjs');
+
+const upstream = path.join(__dirname, '..', '..', '.upstream');
 
 async function makeRuntime(t) {
   const runtime = await fs.mkdtemp(path.join(__dirname, '.engine-test-'));
   t.after(() => fs.rm(runtime, { recursive: true, force: true }));
   await fs.mkdir(path.join(runtime, 'lists'), { recursive: true });
+  await fs.mkdir(path.join(runtime, 'bin'), { recursive: true });
+  await fs.writeFile(path.join(runtime, 'bin', 'winws2.exe'), '');
+  // Фикстура повторяет формат апстрима 2.x: winws2.exe, Lua, пустые строки
+  // внутри переносов ^ и переменные YouTube WS.
   await fs.writeFile(path.join(runtime, 'general.bat'), [
     '@echo off',
-    'start "zapret: test" /min "%BIN%winws.exe" --wf-tcp=80,443 --hostlist="%LISTS%list-general.txt" --new',
+    'start "zapret: test" /min "%BIN%winws2.exe" ^',
+    '--wf-tcp=80,443 ^',
+    '',
+    '--lua-init=@"%LUA%zapret-lib.lua" ^',
+    '--hostlist="%LISTS%list-general.txt" %YoutubeWSOptions% %YoutubeWSProfile% --new',
   ].join('\r\n'));
   return runtime;
 }
@@ -47,48 +58,19 @@ function fakeDependencies(child, probe) {
   };
 }
 
-test('legacy strategies still launch winws.exe', () => {
-  const source = 'start "zapret: test" /min "%BIN%winws.exe" --wf-tcp=80,443 --hostlist="%LISTS%list-general.txt" --new';
-  const launch = parseStrategyLaunch(source, 'C:\\zapret');
-  assert.equal(launch.executable, 'winws.exe');
-  assert.deepEqual(launch.args, ['--wf-tcp=80,443', '--hostlist=C:\\zapret\\lists\\list-general.txt', '--new']);
-});
-
-test('zapret2 strategies launch winws2.exe with Lua and YouTube WS arguments', async (t) => {
-  const runtime = await makeRuntime(t);
-  const source = [
-    'start "zapret: test" /min "%BIN%winws2.exe" --wf-tcp-out=80,443,%GameFilterTCP% --wf-udp-out=443,%GameFilterUDP% %YoutubeWSOptions% ^',
-    '--lua-init=@"%LUA%blobs.lua" ^',
-    '%YoutubeWSProfile% ^',
-    '--name="Domain Quic" --hostlist="%LISTS%list-general.txt" --new',
-  ].join('\r\n');
-  const launch = parseStrategyLaunch(source, runtime, { tcp: '12', udp: '12' }, await readYoutubeWs(runtime));
-
-  assert.equal(launch.executable, 'winws2.exe');
-  assert.ok(launch.args.includes('--wf-tcp-out=80,443,12'));
-  assert.ok(launch.args.includes('--wf-tcp-empty=1'));
-  assert.ok(launch.args.includes('--lua-desync=wssize_first_retry'));
-  assert.ok(launch.args.includes('--lua-desync=multidisorder:pos=1,midsld-1:ip_id=zero'));
-  assert.ok(launch.args.some((arg) => arg.endsWith('blobs.lua')));
-  assert.ok(launch.args.every((arg) => !/%[A-Za-z]/.test(arg)));
-});
-
-test('YouTube WS modes match upstream defaults and saved settings', async (t) => {
-  const runtime = await makeRuntime(t);
-  const utils = path.join(runtime, 'utils');
-  await fs.mkdir(utils, { recursive: true });
-  const settingsFile = path.join(utils, 'youtube_ws.enabled');
-
-  assert.equal((await readYoutubeWs(runtime)).mode, 'ws-disorder');
-  await fs.writeFile(settingsFile, 'mode=disabled\r\n');
-  assert.deepEqual(await readYoutubeWs(runtime), { mode: 'disabled', options: '', profile: '' });
-  await fs.writeFile(settingsFile, 'mode=ws-fake\r\n');
-  const fake = await readYoutubeWs(runtime);
-  assert.equal(fake.mode, 'ws-fake');
-  assert.ok(fake.options.includes('--blob=gz:0x00000000'));
-  assert.ok(fake.profile.includes('--lua-desync=fake:blob=gz:'));
-  await fs.writeFile(settingsFile, 'mode=unknown\r\n');
-  assert.equal((await readYoutubeWs(runtime)).mode, 'disabled');
+test('all current upstream strategies produce winws2 arguments', async () => {
+  const strategies = await listStrategies(upstream);
+  assert.ok(strategies.length >= 20, `Expected at least 20 strategies, got ${strategies.length}`);
+  assert.equal(strategies[0].id, 'general.bat');
+  for (const strategy of strategies) {
+    const source = await fs.readFile(path.join(upstream, strategy.id), 'utf8');
+    const args = parseStrategy(source, 'C:\\ProgramData\\ZapretClient\\runtime');
+    assert.ok(args.length > 20, strategy.id);
+    assert.ok(args.includes('--new'), strategy.id);
+    assert.ok(args.every((arg) => !/%(?:BIN|LISTS|LUA|GameFilter|YoutubeWS)/.test(arg)), strategy.id);
+    assert.ok(args.some((arg) => arg.includes('list-general.txt')), strategy.id);
+    assert.ok(args.some((arg) => arg.startsWith('--lua-init=')), strategy.id);
+  }
 });
 
 test('Windows quoted arguments stay intact', () => {
@@ -100,6 +82,76 @@ test('Windows quoted arguments stay intact', () => {
 test('unsupported variables fail closed', () => {
   const source = 'start "zapret: test" /min "%BIN%winws.exe" --wf-tcp=%UNKNOWN%';
   assert.throws(() => parseStrategy(source, 'C:\\zapret'), /неподдерживаемую переменную/);
+});
+
+test('legacy winws.exe strategies still parse', () => {
+  const source = 'start "zapret: old" /min "%BIN%winws.exe" --wf-tcp=80 --hostlist="%LISTS%list-general.txt" --new';
+  const args = parseStrategy(source, 'C:\\zapret');
+  assert.ok(args.includes('--new'));
+  assert.ok(args.some((arg) => arg.includes('list-general.txt')));
+});
+
+test('blank lines inside caret continuations are skipped like for /f', () => {
+  const source = [
+    '@echo off',
+    'start "zapret: t" /min "%BIN%winws2.exe" ^',
+    '',
+    '--wf-tcp=80 ^',
+    '',
+    '--new',
+  ].join('\r\n');
+  assert.deepEqual(parseStrategy(source, 'C:\\zapret'), ['--wf-tcp=80', '--new']);
+});
+
+test('YouTube WS modes replicate service.bat', () => {
+  assert.equal(youtubeWsVariables('disabled').options, '');
+  assert.equal(youtubeWsVariables('disabled').profile, '');
+  const fake = youtubeWsVariables('ws-fake');
+  assert.ok(fake.options.includes('--blob=gz:0x00000000'));
+  assert.ok(fake.profile.includes('--lua-desync=fake:blob=gz:tcp_seq=-10000'));
+  const disorder = youtubeWsVariables('ws-disorder');
+  assert.ok(disorder.profile.includes('--lua-desync=multidisorder:pos=1,midsld-1'));
+  assert.ok(disorder.options.includes('wssize-compensate.lua'));
+  assert.equal(youtubeWsVariables('unknown-mode').mode, 'ws-disorder');
+});
+
+test('youtube_ws.enabled defaults to ws-disorder and is created when missing', async (t) => {
+  const runtime = await makeRuntime(t);
+  const ws = await readYoutubeWs(runtime);
+  assert.equal(ws.mode, 'ws-disorder');
+  const content = await fs.readFile(path.join(runtime, 'utils', 'youtube_ws.enabled'), 'utf8');
+  assert.match(content, /mode=ws-disorder/);
+  await fs.writeFile(path.join(runtime, 'utils', 'youtube_ws.enabled'), 'mode=ws-fake\n');
+  assert.equal((await readYoutubeWs(runtime)).mode, 'ws-fake');
+});
+
+test('game filter replicates service.bat key=value parsing', async (t) => {
+  const runtime = await makeRuntime(t);
+  await fs.mkdir(path.join(runtime, 'utils'), { recursive: true });
+  const file = path.join(runtime, 'utils', 'game_filter.enabled');
+  assert.deepEqual(await readGameFilter(runtime), { mode: 'disabled', tcp: '12', udp: '12' });
+  await fs.writeFile(file, 'all\r\n');
+  assert.deepEqual(await readGameFilter(runtime), { mode: 'all', tcp: '1024-65535', udp: '1024-65535' });
+  await fs.writeFile(file, 'tcp=1024-2048\r\nudp=3000-4000\r\nmode=all\r\n');
+  assert.deepEqual(await readGameFilter(runtime), { mode: 'all', tcp: '1024-2048', udp: '3000-4000' });
+  await fs.writeFile(file, 'tcp=\r\n');
+  assert.deepEqual(await readGameFilter(runtime), { mode: 'tcp', tcp: '1024-65535', udp: '12' });
+  await fs.writeFile(file, 'mode=all\r\n\ntcp=not-a-range\r\n\n');
+  assert.deepEqual(await readGameFilter(runtime), { mode: 'all', tcp: '1024-65535', udp: '1024-65535' });
+  // Последний кандидат побеждает, даже если он невалидный (как в for /f оригинала).
+  await fs.writeFile(file, 'mode=all\r\n\ntcp=1024-2048\r\n\ntcp=bad\r\n\n');
+  assert.deepEqual(await readGameFilter(runtime), { mode: 'all', tcp: '1024-65535', udp: '1024-65535' });
+  // Валидатор оригинала: без ведущих нулей, start <= end, <= 65535, пробелы убираются.
+  await fs.writeFile(file, 'mode=all\r\n\ntcp=01024\r\n\n');
+  assert.equal((await readGameFilter(runtime)).tcp, '1024-65535');
+  await fs.writeFile(file, 'mode=all\r\n\ntcp=2048-1024\r\n\n');
+  assert.equal((await readGameFilter(runtime)).tcp, '1024-65535');
+  await fs.writeFile(file, 'mode=all\r\n\ntcp=70000\r\n\n');
+  assert.equal((await readGameFilter(runtime)).tcp, '1024-65535');
+  await fs.writeFile(file, 'mode=all\r\n\ntcp=1024 - 2048, 3000\r\n\n');
+  assert.equal((await readGameFilter(runtime)).tcp, '1024-2048,3000');
+  await fs.writeFile(file, '; comment\r\n\nmode=all\r\n\n');
+  assert.equal((await readGameFilter(runtime)).mode, 'all');
 });
 
 test('service probes require their expected HTTP status', () => {
@@ -148,7 +200,7 @@ test('best strategy ranks HTTP, DPI, ping availability and latency', () => {
   assert.equal(selectBestResult([onePing, slow]).strategy, 'slow.bat');
 });
 
-test('a clean unexpected winws exit is reported', async (t) => {
+test('a clean unexpected winws2 exit is reported', async (t) => {
   const runtime = await makeRuntime(t);
   const child = fakeChild();
   const messages = [];
@@ -161,7 +213,7 @@ test('a clean unexpected winws exit is reported', async (t) => {
   child.exitCode = 0;
   child.emit('exit', 0);
   assert.equal(engine.child, null);
-  assert.deepEqual(messages, ['winws.exe самостоятельно остановился']);
+  assert.deepEqual(messages, ['winws2.exe самостоятельно остановился']);
 });
 
 test('disconnect during service probes cancels the pending connection', async (t) => {

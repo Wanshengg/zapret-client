@@ -37,112 +37,135 @@ function tokenize(command) {
   return tokens;
 }
 
+// Режимы YouTube WS — точная копия :youtube_ws_mode из service.bat (апстрим 2.x).
 const YOUTUBE_WS_MODES = {
   disabled: { actions: '', extra: '' },
   'ws-fake': {
     actions: '--lua-desync=fake:blob=gz:tcp_seq=-10000:tcp_ack=-66000:ip_id=zero:repeats=5 --lua-desync=multidisorder:pos=1,midsld:ip_id=zero',
     extra: '--blob=gz:0x00000000',
   },
-  'ws-disorder': {
-    actions: '--lua-desync=multidisorder:pos=1,midsld-1:ip_id=zero',
-    extra: '',
-  },
-  'ws-disorder2': {
-    actions: '--lua-desync=multidisorder:pos=1,sld+2,midsld+2,endhost-3:ip_id=zero',
-    extra: '',
-  },
+  'ws-disorder': { actions: '--lua-desync=multidisorder:pos=1,midsld-1:ip_id=zero', extra: '' },
+  'ws-disorder2': { actions: '--lua-desync=multidisorder:pos=1,sld+2,midsld+2,endhost-3:ip_id=zero', extra: '' },
 };
 
-function buildYoutubeWs(runtimeDir, requestedMode = 'ws-disorder') {
-  const mode = Object.hasOwn(YOUTUBE_WS_MODES, requestedMode) ? requestedMode : 'disabled';
+function youtubeWsVariables(mode) {
+  if (!YOUTUBE_WS_MODES[mode]) mode = 'ws-disorder';
   if (mode === 'disabled') return { mode, options: '', profile: '' };
-
-  const lua = path.join(runtimeDir, 'lua') + path.sep;
   const { actions, extra } = YOUTUBE_WS_MODES[mode];
-  const options = [
-    '--wf-tcp-empty=1',
-    '--ipcache-hostname=1',
-    `--lua-init=@"${lua}wssize-compensate.lua"`,
-    `--lua-init=@"${lua}wssize-retry.lua"`,
-    extra,
-  ].filter(Boolean).join(' ');
-  const profile = [
-    '--name="GooglevideoWS"',
-    '--filter-tcp=443',
-    '--hostlist-domains=googlevideo.com',
-    '--payload=all',
-    '--in-range=-s1',
-    '--lua-desync=wssize_first_retry',
-    '--lua-desync=wssize_compensate',
-    '--in-range=x',
-    '--lua-desync=wssize:wsize=1:scale=1',
-    '--payload=tls_client_hello',
-    actions,
-    '--new',
-  ].filter(Boolean).join(' ');
+  // Оба пути запуска резолвят эти Lua-файлы из bin (cwd процесса = bin).
+  let options = '--wf-tcp-empty=1 --ipcache-hostname=1 --lua-init=@"..\\lua\\wssize-compensate.lua" --lua-init=@"..\\lua\\wssize-retry.lua"';
+  if (extra) options += ` ${extra}`;
+  const profile = `--name=GooglevideoWS --filter-tcp=443 --hostlist-domains=googlevideo.com --payload=all --in-range=-s1 --lua-desync=wssize_first_retry --lua-desync=wssize_compensate --in-range=x --lua-desync=wssize:wsize=1:scale=1 --payload=tls_client_hello ${actions} --new`;
   return { mode, options, profile };
 }
 
 async function readYoutubeWs(runtimeDir) {
-  let requestedMode = 'ws-disorder';
+  const file = path.join(runtimeDir, 'utils', 'youtube_ws.enabled');
+  let mode = 'ws-disorder';
   try {
-    const content = await fs.readFile(path.join(runtimeDir, 'utils', 'youtube_ws.enabled'), 'utf8');
-    requestedMode = content.match(/^mode=([a-z][a-z0-9-]*)$/mi)?.[1]?.toLowerCase() || 'disabled';
-  } catch { /* Zapret 2 enables ws-disorder by default. */ }
-  return buildYoutubeWs(runtimeDir, requestedMode);
+    const content = await fs.readFile(file, 'utf8');
+    const match = content.match(/^mode=([a-z][a-z0-9-]*)[ \t]*$/im);
+    if (match) mode = match[1].toLowerCase();
+  } catch (error) {
+    if (error.code !== 'ENOENT') throw error;
+    await fs.mkdir(path.dirname(file), { recursive: true });
+    await fs.writeFile(file, `mode=${mode}\n`, 'utf8');
+  }
+  return youtubeWsVariables(mode);
 }
 
-function parseStrategyLaunch(
-  source,
-  runtimeDir,
-  gameFilter = { tcp: '12', udp: '12' },
-  youtubeWs = buildYoutubeWs(runtimeDir),
-) {
-  const command = source
+function parseStrategy(source, runtimeDir, gameFilter = { tcp: '12', udp: '12' }, youtubeWs = null) {
+  // for /f в service.bat пропускает пустые строки, поэтому убираем их до склейки переносов ^.
+  const normalized = source
     .replace(/^\uFEFF/, '')
     .replace(/\r/g, '')
-    .replace(/\^\n/g, ' ')
-    .split('\n')
-    .find((line) => /^\s*start\s+"zapret:.*winws2?\.exe"/i.test(line));
-
-  if (!command) throw new Error('В BAT-файле не найдена команда запуска winws.exe или winws2.exe');
-  const match = command.match(/winws(2?)\.exe"\s+(.+)$/i);
+    .split('\n').filter((line) => line.trim()).join('\n')
+    .replace(/\^\n/g, ' ');
+  const lines = normalized.split('\n');
+  // Апстрим 2.x запускает winws2.exe + Lua; старые релизы — winws.exe.
+  let command = lines.find((line) => /^\s*start\s+"zapret:.*winws2\.exe"/i.test(line));
+  let executable = 'winws2.exe';
+  if (!command) {
+    command = lines.find((line) => /^\s*start\s+"zapret:.*winws\.exe"/i.test(line));
+    executable = 'winws.exe';
+  }
+  if (!command) throw new Error('В BAT-файле не найдена команда запуска winws');
+  const match = command.match(new RegExp(`${executable}"\\s+(.+)$`, 'i'));
   if (!match) throw new Error('Не удалось прочитать аргументы стратегии');
 
   const bin = path.join(runtimeDir, 'bin') + path.sep;
   const lists = path.join(runtimeDir, 'lists') + path.sep;
   const lua = path.join(runtimeDir, 'lua') + path.sep;
-  const expanded = match[2]
+  const ws = youtubeWs ?? youtubeWsVariables('ws-disorder');
+  const expanded = match[1]
     .replaceAll('%BIN%', bin)
     .replaceAll('%LISTS%', lists)
     .replaceAll('%LUA%', lua)
     .replaceAll('%GameFilterTCP%', gameFilter.tcp)
     .replaceAll('%GameFilterUDP%', gameFilter.udp)
-    .replaceAll('%YoutubeWSOptions%', youtubeWs.options)
-    .replaceAll('%YoutubeWSProfile%', youtubeWs.profile);
+    .replaceAll('%GameFilter%', gameFilter.tcp)
+    .replaceAll('%YoutubeWSOptions%', ws.options)
+    .replaceAll('%YoutubeWSProfile%', ws.profile);
 
   if (/%[A-Za-z][A-Za-z0-9_]*%/.test(expanded)) {
     throw new Error('Стратегия содержит неподдерживаемую переменную окружения');
   }
-  return { executable: `winws${match[1]}.exe`, args: tokenize(expanded) };
+  return tokenize(expanded);
 }
 
-function parseStrategy(source, runtimeDir, gameFilter, youtubeWs) {
-  return parseStrategyLaunch(source, runtimeDir, gameFilter, youtubeWs).args;
+function validateGameFilterRange(candidate) {
+  // Точная копия :validate_game_filter_range + :gf_validate_item из service.bat.
+  if (!candidate) return null;
+  const compact = candidate.replace(/ /g, '');
+  if (!compact) return null;
+  for (const item of compact.split(',')) {
+    const match = item.match(/^([1-9]\d*)(?:-([1-9]\d*))?$/);
+    if (!match) return null;
+    if (match[1].length > 5 || (match[2] !== undefined && match[2].length > 5)) return null;
+    const start = Number(match[1]);
+    const end = match[2] !== undefined ? Number(match[2]) : start;
+    if (start > 65535 || end > 65535 || start > end) return null;
+  }
+  return compact;
 }
 
 async function readGameFilter(runtimeDir) {
-  const fallback = { tcp: '12', udp: '12' };
+  // Повторяет :game_switch_status из service.bat: кандидаты собираются в цикле,
+  // валидируются после него (последний кандидат побеждает), режим нормализуется.
+  let mode = 'disabled';
+  let tcpRange = '1024-65535';
+  let udpRange = '1024-65535';
+  let tcpCandidate = '';
+  let udpCandidate = '';
   try {
     const content = await fs.readFile(path.join(runtimeDir, 'utils', 'game_filter.enabled'), 'utf8');
-    const mode = content.match(/^mode=(.*)$/mi)?.[1]?.trim().toLowerCase();
-    const tcp = content.match(/^tcp=(.*)$/mi)?.[1]?.trim() || '1024-65535';
-    const udp = content.match(/^udp=(.*)$/mi)?.[1]?.trim() || '1024-65535';
-    if (mode === 'all') return { tcp, udp };
-    if (mode === 'tcp') return { tcp, udp: '12' };
-    if (mode === 'udp') return { tcp: '12', udp };
+    for (const line of content.split(/\r?\n/)) {
+      // for /f пропускает пустые строки и строки с eol-символом ';'.
+      if (!line.trim() || line.startsWith(';')) continue;
+      const separator = line.indexOf('=');
+      const key = (separator < 0 ? line : line.slice(0, separator)).trim().toLowerCase();
+      const value = separator < 0 ? '' : line.slice(separator + 1).trim();
+      if (key === 'mode') mode = value.toLowerCase();
+      else if (key === 'all') mode = 'all';
+      else if (key === 'tcp') {
+        if (!value) mode = 'tcp';
+        else tcpCandidate = value;
+      } else if (key === 'udp') {
+        if (!value) mode = 'udp';
+        else udpCandidate = value;
+      }
+    }
   } catch { /* Game filter is optional. */ }
-  return fallback;
+  const tcpValidated = validateGameFilterRange(tcpCandidate);
+  if (tcpValidated) tcpRange = tcpValidated;
+  const udpValidated = validateGameFilterRange(udpCandidate);
+  if (udpValidated) udpRange = udpValidated;
+  if (mode !== 'all' && mode !== 'tcp' && mode !== 'udp') mode = 'disabled';
+  return {
+    mode,
+    tcp: mode === 'all' || mode === 'tcp' ? tcpRange : '12',
+    udp: mode === 'all' || mode === 'udp' ? udpRange : '12',
+  };
 }
 
 async function listStrategies(runtimeDir) {
@@ -351,14 +374,15 @@ class ZapretEngine {
 
   async startProcess(strategy) {
     const source = await fs.readFile(path.join(this.runtimeDir, strategy), 'utf8');
-    const launch = parseStrategyLaunch(
-      source,
-      this.runtimeDir,
-      await readGameFilter(this.runtimeDir),
-      await readYoutubeWs(this.runtimeDir),
-    );
-    const executable = path.join(this.runtimeDir, 'bin', launch.executable);
-    const child = this.spawn(executable, launch.args, {
+    const [gameFilter, youtubeWs] = await Promise.all([
+      readGameFilter(this.runtimeDir), readYoutubeWs(this.runtimeDir),
+    ]);
+    const args = parseStrategy(source, this.runtimeDir, gameFilter, youtubeWs);
+    let executable = path.join(this.runtimeDir, 'bin', 'winws2.exe');
+    try { await fs.access(executable); }
+    catch { executable = path.join(this.runtimeDir, 'bin', 'winws.exe'); }
+    const exeName = path.basename(executable);
+    const child = this.spawn(executable, args, {
       cwd: path.join(this.runtimeDir, 'bin'),
       windowsHide: true,
       stdio: 'ignore',
@@ -371,16 +395,16 @@ class ZapretEngine {
       if (this.child === child) this.child = null;
       if (!this.testing && generation === this.generation) {
         const reason = code === 0
-          ? `${launch.executable} самостоятельно остановился`
+          ? `${exeName} самостоятельно остановился`
           : code === null
-            ? `${launch.executable} был завершён внешним процессом`
-            : `${launch.executable} завершился с кодом ${code}`;
+            ? `${exeName} был завершён внешним процессом`
+            : `${exeName} завершился с кодом ${code}`;
         this.hooks.onUnexpectedExit?.(reason);
       }
     });
     await this.sleep(1100);
-    if (spawnError) throw new Error(`Не удалось запустить ${launch.executable}: ${spawnError.message}`);
-    if (child.exitCode !== null) throw new Error(`${launch.executable} завершился с кодом ${child.exitCode}. Запустите клиент от администратора и закройте другие копии zapret.`);
+    if (spawnError) throw new Error(`Не удалось запустить ${exeName}: ${spawnError.message}`);
+    if (child.exitCode !== null) throw new Error(`${exeName} завершился с кодом ${child.exitCode}. Запустите клиент от администратора и закройте другие копии zapret.`);
     return child;
   }
 
@@ -444,7 +468,7 @@ class ZapretEngine {
             this.probe('https://discord.com/api/v10/gateway', 7000, 200),
           ]);
           if (generation !== this.generation) return null;
-          // DPI uploads can saturate a filtered connection and distort the service probes.
+          // DPI-загрузка может забить фильтрованный канал и исказить замеры сервисов.
           const dpi = checkOnly ? await this.dpiProbe(dpiTarget, dpiPayload) : undefined;
           if (generation !== this.generation) return null;
           const result = buildStrategyResult(strategy, youtube, discord, dpi);
@@ -498,7 +522,7 @@ class ZapretEngine {
 }
 
 module.exports = {
-  ZapretEngine, listStrategies, naturalName, parseStrategy, parseStrategyLaunch, readYoutubeWs,
-  buildYoutubeWs, tokenize, probe, isProbeSuccessful, parseCurlMetrics, parseDpiMetrics,
-  buildStrategyResult, compareStrategyResults, selectBestResult, getDpiTarget, probeDpi,
+  ZapretEngine, listStrategies, naturalName, parseStrategy, tokenize, probe, isProbeSuccessful,
+  parseCurlMetrics, parseDpiMetrics, buildStrategyResult, compareStrategyResults, selectBestResult,
+  getDpiTarget, probeDpi, readGameFilter, readYoutubeWs, youtubeWsVariables,
 };
